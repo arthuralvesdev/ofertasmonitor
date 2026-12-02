@@ -115,10 +115,14 @@ O container está configurado com `restart: unless-stopped` e voltará a rodar a
 
 ## 📱 Comandos no Telegram Privado
 
-Abra conversa com o seu Bot no Telegram e envie `/start`.
+Na conversa privada com o bot, envie `/menu` ou `/start`. Toque em **Adicionar monitor**, digite o nome do produto e informe o preço máximo ou toque em **Sem limite de preço**. **Cancelar** descarta o cadastro em andamento. Use **Meus monitores** para ver os monitores cadastrados.
 
 | Comando | Descrição | Exemplo |
 |---|---|---|
+| `/menu` | Abre o menu interativo | `/menu` |
+| `/add` | Inicia o cadastro guiado | `/add` |
+| `/cancel` | Cancela o cadastro em andamento | `/cancel` |
+| `/help` | Mostra a lista de comandos | `/help` |
 | `/add "<produto>" [preco]` | Cadastra um novo produto monitorado | `/add "Ryzen 7 7800X3D" 2200` |
 | `/add "SSD NVMe 2TB" 700` | Monitora SSD de 2TB até R$ 700 | `/add "SSD NVMe 2TB" 700` |
 | `/list` | Lista todos os monitores ativos e pausados | `/list` |

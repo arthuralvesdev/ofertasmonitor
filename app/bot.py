@@ -9,9 +9,12 @@ import re
 from typing import Optional, Tuple
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -148,18 +151,61 @@ def format_deal_message(
     lines.append(f"⏰ <b>Horário:</b> {html.escape(format_local_timestamp(seen_at, tz_name))}")
     return "\n".join(lines)
 
+
+class _AddMonitor(StatesGroup):
+    name = State()
+    price = State()
+
+
 def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispatcher]:
     """Cria e configura o Bot e Dispatcher do aiogram com verificação de administrador."""
     bot = Bot(token=settings.telegram_bot_token)
-    dp = Dispatcher()
+    dp = Dispatcher(events_isolation=SimpleEventIsolation())
+    menu_keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Adicionar monitor", callback_data="menu:add")],
+            [InlineKeyboardButton(text="Meus monitores", callback_data="menu:list")],
+        ]
+    )
+    cancel_row = [InlineKeyboardButton(text="Cancelar", callback_data="menu:cancel")]
+    cancel_keyboard = InlineKeyboardMarkup(inline_keyboard=[cancel_row])
+    price_keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Sem limite de preço", callback_data="menu:skip_price")],
+            cancel_row,
+        ]
+    )
 
     def is_admin(user_id: Optional[int]) -> bool:
         return user_id == settings.admin_telegram_user_id
 
+    def can_use_menu(message: Message, user_id: Optional[int]) -> bool:
+        return message.chat.type == ChatType.PRIVATE and is_admin(user_id)
+
+    async def show_menu(message: Message, text: str = "OfertasMonitor — o que você quer fazer?") -> None:
+        await message.answer(text, reply_markup=menu_keyboard)
+
+    async def begin_add(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        prompt = await message.answer(
+            "Digite o nome do produto que quer monitorar. Ex.: Console PlayStation 5 Slim.",
+            reply_markup=cancel_keyboard,
+        )
+        await state.set_data({"prompt_id": prompt.message_id})
+        await state.set_state(_AddMonitor.name)
+
     # --- COMANDOS ---
 
     @dp.message(CommandStart())
-    async def cmd_start(message: Message) -> None:
+    @dp.message(Command("menu"))
+    async def cmd_menu(message: Message, state: FSMContext) -> None:
+        if not can_use_menu(message, message.from_user.id if message.from_user else None):
+            return
+        await state.clear()
+        await show_menu(message)
+
+    @dp.message(Command("help"))
+    async def cmd_help(message: Message) -> None:
         if not is_admin(message.from_user.id if message.from_user else None):
             return
 
@@ -167,6 +213,7 @@ def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispat
             "👋 <b>Bem-vindo ao OfertasMonitor!</b>\n\n"
             "Sistema conectado aos seus grupos para alertar promoções desejadas.\n\n"
             "<b>Comandos disponíveis:</b>\n"
+            "<code>/menu</code> — Abre o cadastro guiado e a lista de monitores\n"
             "➕ <code>/add \"Nome do Produto\" [preco_max]</code> — Cadastra monitor\n"
             "📋 <code>/list</code> — Lista monitores cadastrados\n"
             "🔍 <code>/show &lt;id&gt;</code> — Ver detalhes de um monitor\n"
@@ -184,16 +231,16 @@ def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispat
         )
         await message.answer(help_text, parse_mode=ParseMode.HTML)
 
-    @dp.message(Command("help"))
-    async def cmd_help(message: Message) -> None:
-        await cmd_start(message)
-
     @dp.message(Command("add"))
-    async def cmd_add(message: Message) -> None:
+    async def cmd_add(message: Message, state: FSMContext) -> None:
         if not is_admin(message.from_user.id if message.from_user else None):
             return
 
         text = (message.text or "").strip()
+        if len(text.split(maxsplit=1)) == 1:
+            if message.chat.type == ChatType.PRIVATE:
+                await begin_add(message, state)
+            return
         # Aceita /add "Nome do Produto" 2200 ou /add "Nome" 2.199,90 ou /add Nome
         pattern = re.compile(r'^/add\s+(?:"([^"]+)"|(\S+))(?:\s+([\d.,]+))?', re.IGNORECASE)
         match = pattern.match(text)
@@ -209,6 +256,11 @@ def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispat
         raw_price = match.group(3)
 
         target_price_cents = parse_brl_to_cents(raw_price) if raw_price else None
+        await save_monitor(message, state, product_name, target_price_cents)
+
+    async def save_monitor(
+        message: Message, state: FSMContext, product_name: str, target_price_cents: Optional[int]
+    ) -> None:
         is_coupon = "cupom" in product_name.lower()
         category = "coupon" if is_coupon else None
 
@@ -237,6 +289,7 @@ def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispat
             allowed_stores=allowed_stores,
             category=category,
         )
+        await state.clear()
 
         price_msg = (
             f"R$ {target_price_cents / 100:.2f}" if target_price_cents else "Sem limite de preço"
@@ -250,7 +303,7 @@ def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispat
             f"Para personalizar palavras use: <code>/words {monitor_id} termo1, termo2</code>\n"
             f"Para adicionar exclusões use: <code>/ignore {monitor_id} case, adaptador, usado</code>"
         )
-        await message.answer(res, parse_mode=ParseMode.HTML)
+        await message.answer(res, parse_mode=ParseMode.HTML, reply_markup=menu_keyboard)
 
     @dp.message(Command("addcoupon"))
     async def cmd_addcoupon(message: Message) -> None:
@@ -304,11 +357,14 @@ def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispat
         if not is_admin(message.from_user.id if message.from_user else None):
             return
 
+        await send_monitor_list(message)
+
+    async def send_monitor_list(message: Message) -> None:
         monitors = await db.list_monitors()
         if not monitors:
             await message.answer(
-                "Nenhum produto monitorado no momento.\nUse <code>/add \"Produto\" [preco]</code> para começar.",
-                parse_mode=ParseMode.HTML,
+                "Nenhum produto monitorado no momento.",
+                reply_markup=menu_keyboard,
             )
             return
 
@@ -325,7 +381,7 @@ def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispat
                     f"{status_icon} <b>#{m.id}</b>: {html.escape(m.name)} (Teto: {price_str})"
                 )
         lines.append("\nUse <code>/show &lt;id&gt;</code> para ver filtros ou <code>/stats &lt;id&gt;</code> para estatísticas.")
-        await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+        await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=menu_keyboard)
 
     @dp.message(Command("show"))
     async def cmd_show(message: Message) -> None:
@@ -624,7 +680,75 @@ def create_bot_dispatcher(settings: Settings, db: Database) -> Tuple[Bot, Dispat
         await db.add_or_update_source(chat_id=chat_id, title="", is_active=False)
         await message.answer(f"⏸️ Fonte {chat_id} desativada da allowlist.", parse_mode=ParseMode.HTML)
 
+    @dp.message(Command("cancel"))
+    async def cmd_cancel(message: Message, state: FSMContext) -> None:
+        if not can_use_menu(message, message.from_user.id if message.from_user else None):
+            return
+        active = await state.get_state()
+        await state.clear()
+        await show_menu(message, "Cadastro cancelado." if active else "Nenhum cadastro em andamento.")
+
+    @dp.message(_AddMonitor.name, F.text, ~F.text.startswith("/"))
+    async def receive_monitor_name(message: Message, state: FSMContext) -> None:
+        if not can_use_menu(message, message.from_user.id if message.from_user else None):
+            return
+        name = " ".join((message.text or "").split())
+        if len(name) > 120 or not normalize_for_matching(name):
+            await message.answer("Digite um nome de produto com até 120 caracteres.")
+            return
+        prompt = await message.answer(
+            f"Qual o preço máximo para {name}?\n"
+            "Digite um valor, como 2.500,00, ou escolha Sem limite de preço.",
+            reply_markup=price_keyboard,
+        )
+        await state.set_data({"name": name, "prompt_id": prompt.message_id})
+        await state.set_state(_AddMonitor.price)
+
+    @dp.message(_AddMonitor.price, F.text, ~F.text.startswith("/"))
+    async def receive_monitor_price(message: Message, state: FSMContext) -> None:
+        if not can_use_menu(message, message.from_user.id if message.from_user else None):
+            return
+        price = re.sub(r"^r\$\s*", "", (message.text or "").strip(), flags=re.IGNORECASE)
+        valid = re.fullmatch(
+            r"(?:\d{1,9}(?:[,.]\d{1,2})?|\d{1,3}(?:\.\d{3}){1,2}(?:,\d{1,2})?)",
+            price,
+        )
+        cents = parse_brl_to_cents(price) if valid else None
+        if not cents:
+            await message.answer(
+                "Digite um preço maior que zero, como 2.500,00, ou escolha Sem limite de preço no botão acima."
+            )
+            return
+        data = await state.get_data()
+        await save_monitor(message, state, data["name"], cents)
+
     # --- CALLBACKS ---
+
+    @dp.callback_query(F.data.in_({"menu:add", "menu:list", "menu:skip_price", "menu:cancel"}))
+    async def callback_menu(query: CallbackQuery, state: FSMContext) -> None:
+        message = query.message
+        if not isinstance(message, Message) or not can_use_menu(message, query.from_user.id):
+            await query.answer("Não autorizado.", show_alert=True)
+            return
+        if query.data == "menu:add":
+            await query.answer()
+            await begin_add(message, state)
+        elif query.data == "menu:list":
+            await query.answer()
+            await send_monitor_list(message)
+        else:
+            data = await state.get_data()
+            if message.message_id != data.get("prompt_id") or (
+                query.data == "menu:skip_price" and "name" not in data
+            ):
+                await query.answer("Esse passo não está mais ativo.")
+                return
+            await query.answer()
+            if query.data == "menu:cancel":
+                await state.clear()
+                await show_menu(message, "Cadastro cancelado.")
+            else:
+                await save_monitor(message, state, data["name"], None)
 
     @dp.callback_query(F.data.startswith("ignore:"))
     async def callback_ignore_offer(query: CallbackQuery) -> None:
