@@ -1,0 +1,27 @@
+name: ofertasmonitor
+
+services:
+  ofertasmonitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ofertasmonitor
+    restart: unless-stopped
+    stop_grace_period: 30s
+    user: "1000:1000"
+    volumes:
+      - ./data:/data
+      - ./app:/app/app:ro
+      - ./scripts:/app/scripts:ro
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/data
+      - DATABASE_PATH=/data/ofertas.db
+      - TELEGRAM_SESSION_PATH=/data/telethon_user.session
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Sem portas expostas: toda comunicação com o Telegram ocorre via conexões de saída
