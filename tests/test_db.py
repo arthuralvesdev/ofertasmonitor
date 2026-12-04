@@ -48,9 +48,8 @@ async def test_sources_allowlist(tmp_db: Database):
     await tmp_db.add_or_update_source(-100111, "Canal Promo 1", is_active=True)
     await tmp_db.add_or_update_source(-100222, "Canal Promo 2", is_active=False)
 
-    active_ids = await tmp_db.get_active_source_ids()
-    assert -100111 in active_ids
-    assert -100222 not in active_ids
+    assert await tmp_db.is_source_active(-100111)
+    assert not await tmp_db.is_source_active(-100222)
 
     sources = await tmp_db.list_sources()
     assert len(sources) == 2
@@ -106,6 +105,16 @@ async def test_offer_stats_and_sightings(tmp_db: Database):
         raw_chat_title="Grupo A",
         seen_at="2026-09-02T10:00:00Z",
     )
+    assert (await tmp_db.get_offer(offer_id)).sightings_count == 0
+    await tmp_db.register_offer_sighting(
+        offer_id=offer_id,
+        chat_id=-1001,
+        chat_title="Grupo A",
+        message_id=1,
+        price_cents=30000,
+        seen_at="2026-09-02T10:00:00Z",
+        raw_text="primeira publicação",
+    )
 
     # Adiciona repetições da oferta em outros grupos
     await tmp_db.register_offer_sighting(
@@ -131,6 +140,15 @@ async def test_offer_stats_and_sightings(tmp_db: Database):
     assert offer is not None
     # 1 inicial + 2 novas ocorrências = 3
     assert offer.sightings_count == 3
+
+    async with tmp_db.connect() as conn:
+        await conn.execute("UPDATE offers SET sightings_count = 4 WHERE id = ?", (offer_id,))
+        await conn.execute("ALTER TABLE notification_outbox DROP COLUMN retry_at")
+        await conn.commit()
+    await tmp_db.init_db()
+    assert (await tmp_db.get_offer(offer_id)).sightings_count == 3
+    await tmp_db.enqueue_notification(offer_id, 123, "alerta")
+    assert len(await tmp_db.fetch_pending_outbox()) == 1
 
     # Estatísticas do monitor
     stats = await tmp_db.get_monitor_stats(m_id)

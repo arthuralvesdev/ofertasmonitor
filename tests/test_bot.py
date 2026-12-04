@@ -6,14 +6,15 @@ from app.bot import build_deal_keyboard, format_deal_message
 def test_build_deal_keyboard():
     # Com URL válida
     kb_with_url = build_deal_keyboard("https://kabum.com.br/produto/123", 10)
-    assert len(kb_with_url.inline_keyboard) == 2
+    assert len(kb_with_url.inline_keyboard) == 3
     assert kb_with_url.inline_keyboard[0][0].text == "🛒 ABRIR OFERTA"
     assert kb_with_url.inline_keyboard[0][0].url == "https://kabum.com.br/produto/123"
     assert kb_with_url.inline_keyboard[1][0].callback_data == "ignore:10"
+    assert kb_with_url.inline_keyboard[2][0].callback_data == "offer:monitor:10"
 
-    # Sem URL (apenas botão ignorar)
+    # Sem URL, as ações do alerta continuam disponíveis
     kb_no_url = build_deal_keyboard(None, 10)
-    assert len(kb_no_url.inline_keyboard) == 1
+    assert len(kb_no_url.inline_keyboard) == 2
     assert kb_no_url.inline_keyboard[0][0].callback_data == "ignore:10"
 
 

@@ -10,7 +10,11 @@ from typing import Optional
 
 from aiogram import Bot
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError
+from aiogram.types import InlineKeyboardButton
+from telethon.tl.types import PeerChannel
+from telethon.utils import resolve_id
+
 from app.bot import (
     build_coupon_keyboard,
     build_deal_keyboard,
@@ -22,7 +26,7 @@ from app.db import Database
 from app.dedupe import DeduplicationAction, evaluate_deduplication, generate_deal_fingerprint
 from app.matcher import find_matching_monitors
 from app.price_parser import parse_message_details
-from app.text_utils import URL_REGEX, canonicalize_url, extract_urls, normalize_for_matching
+from app.text_utils import URL_REGEX, canonicalize_url, extract_urls, is_commercial_url, normalize_for_matching
 
 
 logger = logging.getLogger(__name__)
@@ -68,9 +72,9 @@ class OfferProcessor:
         inbox_id = item["id"]
 
         # 1. Extrai URLs e canoniza a URL principal
-        found_urls = extract_urls(raw_text)
-        canonical_url = canonicalize_url(found_urls[0]) if found_urls else None
+        found_urls = [url for url in extract_urls(raw_text) if is_commercial_url(url)]
         original_url = found_urls[0] if found_urls else None
+        canonical_url = canonicalize_url(original_url) if original_url else None
 
         # 2. Extrai preço, cupom e loja
         details = parse_message_details(raw_text, found_urls)
@@ -104,6 +108,13 @@ class OfferProcessor:
             matches = matches[:1]
             product_title = _extract_product_title(raw_text)
 
+        source_id, source_type = resolve_id(chat_id)
+        source_url = (
+            f"https://t.me/c/{source_id}/{message_id}" if source_type is PeerChannel else None
+        )
+        source_buttons = {"source_url": source_url} if source_url else {}
+        deal_payload = json.dumps({"offer_url": original_url, **source_buttons})
+
         # Processa a deduplicação e a notificação para os monitores selecionados.
         for match in matches:
             monitor = match.monitor
@@ -115,7 +126,7 @@ class OfferProcessor:
             deal_fp = generate_deal_fingerprint(
                 monitor_id=monitor.id,
                 canonical_url=canonical_url,
-                normalized_title=monitor.name,
+                normalized_title=product_title or f"{chat_id}:{message_id}",
                 price_cents=details.price_cents,
                 coupon=details.coupon,
                 store=details.store,
@@ -177,6 +188,7 @@ class OfferProcessor:
                             "type": "coupon",
                             "redeem_url": details.redeem_url or original_url,
                             "cart_url": details.cart_url,
+                            **source_buttons,
                         }
                     )
                 else:
@@ -191,7 +203,7 @@ class OfferProcessor:
                         is_price_drop=False,
                         tz_name=self.settings.timezone,
                     )
-                    btn_payload = None
+                    btn_payload = deal_payload
 
                 await self.db.enqueue_notification(
                     offer_id=offer_id,
@@ -206,12 +218,12 @@ class OfferProcessor:
                     f"{details.price_cents / 100:.2f}" if details.price_cents else "N/D",
                 )
 
-            elif action == DeduplicationAction.PRICE_DROP_NOTIFY:
-                assert existing_offer is not None
-                # Queda de preço: atualiza a oferta existente e re-notifica o usuário
+            elif action in (DeduplicationAction.PRICE_FOUND_NOTIFY, DeduplicationAction.PRICE_DROP_NOTIFY):
+                assert existing_offer is not None and details.price_cents is not None
+                is_price_drop = action is DeduplicationAction.PRICE_DROP_NOTIFY
                 await self.db.update_offer_price(
                     offer_id=existing_offer.id,
-                    new_price_cents=details.price_cents or 0,
+                    new_price_cents=details.price_cents,
                     seen_at=posted_at,
                 )
 
@@ -228,28 +240,27 @@ class OfferProcessor:
                 msg_html = format_deal_message(
                     title=title,
                     price_cents=details.price_cents,
-                    normal_price_cents=existing_offer.price_cents,  # preço anterior vira o "normal"
+                    normal_price_cents=(
+                        existing_offer.price_cents if is_price_drop else details.normal_price_cents
+                    ),
                     store=details.store or existing_offer.store,
                     coupon=details.coupon or existing_offer.coupon,
                     chat_title=chat_title,
                     seen_at=posted_at,
-                    is_price_drop=True,
+                    is_price_drop=is_price_drop,
                     tz_name=self.settings.timezone,
                 )
                 await self.db.enqueue_notification(
                     offer_id=existing_offer.id,
                     chat_id=self.settings.admin_telegram_user_id,
                     text=msg_html,
+                    buttons_json=deal_payload,
                 )
 
                 logger.info(
-                    "Queda de preço para oferta #%s '%s' (De R$ %s para R$ %s)",
-                    existing_offer.id,
-                    monitor.name,
-                    f"{existing_offer.price_cents / 100:.2f}"
-                    if existing_offer.price_cents
-                    else "N/D",
-                    f"{details.price_cents / 100:.2f}" if details.price_cents else "N/D",
+                    "%s para oferta #%s '%s' (R$ %.2f)",
+                    "Queda de preço" if is_price_drop else "Primeiro preço identificado",
+                    existing_offer.id, monitor.name, details.price_cents / 100,
                 )
 
             else:
@@ -295,24 +306,36 @@ class OfferProcessor:
             chat_id = item["chat_id"]
             text = item["text"]
 
-            keyboard = None
-            btn_raw = item.get("buttons_json")
-            if btn_raw:
-                try:
-                    btn_data = json.loads(btn_raw)
-                    if btn_data.get("type") == "coupon":
-                        keyboard = build_coupon_keyboard(
-                            redeem_url=btn_data.get("redeem_url"),
-                            cart_url=btn_data.get("cart_url"),
-                            offer_id=offer_id,
-                        )
-                except Exception:
-                    pass
+            try:
+                btn_data = json.loads(item["buttons_json"]) if item["buttons_json"] else {}
+            except json.JSONDecodeError:
+                logger.warning("Botões inválidos na notificação #%s", outbox_id)
+                btn_data = {}
+            if not isinstance(btn_data, dict):
+                btn_data = {}
+            source_url = btn_data.get("source_url")
+            if btn_data.get("type") == "coupon":
+                redeem_url = btn_data.get("redeem_url")
+                cart_url = btn_data.get("cart_url")
+                keyboard = build_coupon_keyboard(
+                    redeem_url if redeem_url and is_commercial_url(redeem_url) else None,
+                    cart_url if cart_url and is_commercial_url(cart_url) else None,
+                    offer_id,
+                )
+            else:
+                if "offer_url" in btn_data:
+                    target_url = btn_data["offer_url"]
+                else:
+                    offer = await self.db.get_offer(offer_id)
+                    target_url = offer.original_url if offer else None
+                keyboard = build_deal_keyboard(
+                    target_url if target_url and is_commercial_url(target_url) else None, offer_id
+                )
+            if source_url:
+                keyboard.inline_keyboard.append(
+                    [InlineKeyboardButton(text="📨 ABRIR MENSAGEM ORIGINAL", url=source_url)]
+                )
 
-            if keyboard is None:
-                offer = await self.db.get_offer(offer_id)
-                target_url = offer.original_url if offer else None
-                keyboard = build_deal_keyboard(target_url, offer_id)
             try:
                 sent = await self.bot.send_message(
                     chat_id=chat_id,
@@ -321,18 +344,22 @@ class OfferProcessor:
                     reply_markup=keyboard,
                     disable_web_page_preview=False,
                 )
-                await self.db.mark_notification_sent(outbox_id, offer_id, sent.message_id)
-                logger.info("Notificação da oferta #%s enviada com sucesso (Msg ID %s)", offer_id, sent.message_id)
             except TelegramRetryAfter as e:
-                logger.warning("Limite de taxa da Bot API! Aguardando %s segundos...", e.retry_after)
-                await asyncio.sleep(e.retry_after)
-                await self.db.mark_notification_failed(outbox_id, f"Rate limit: retry after {e.retry_after}s")
+                logger.warning("Limite de taxa da Bot API: tentar novamente em %s s", e.retry_after)
+                await self.db.schedule_notification_retry(
+                    outbox_id, str(e), e.retry_after, pause_chat_id=chat_id
+                )
+                break
+            except (TelegramNetworkError, TelegramServerError) as e:
+                delay = 2 ** min(item["attempts"] + 1, 8)
+                logger.warning("Falha temporária na notificação #%s; nova tentativa em %s s", outbox_id, delay)
+                await self.db.schedule_notification_retry(outbox_id, str(e), delay)
             except TelegramAPIError as e:
                 logger.error("Erro da Bot API ao enviar notificação #%s: %s", outbox_id, e)
                 await self.db.mark_notification_failed(outbox_id, str(e))
-            except Exception as e:
-                logger.exception("Erro inesperado ao enviar notificação #%s: %s", outbox_id, e)
-                await self.db.mark_notification_failed(outbox_id, str(e))
+            else:
+                await self.db.mark_notification_sent(outbox_id, offer_id, sent.message_id)
+                logger.info("Notificação da oferta #%s enviada com sucesso (Msg ID %s)", offer_id, sent.message_id)
 
         return count
 

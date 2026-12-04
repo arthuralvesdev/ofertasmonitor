@@ -9,8 +9,17 @@ from app.db import Database
 from app.processor import OfferProcessor
 
 
+@pytest.mark.parametrize(
+    ("chat_id", "source_url"),
+    [
+        (-1001234567890, "https://t.me/c/1234567890/42"),
+        (-123456789, None),
+    ],
+)
 @pytest.mark.asyncio
-async def test_processor_inbox_to_outbox_flow(tmp_db: Database, sample_settings: Settings):
+async def test_processor_inbox_to_outbox_flow(
+    tmp_db: Database, sample_settings: Settings, chat_id: int, source_url: str | None
+):
     # 1. Cria monitor para Ryzen 7 7800X3D
     await tmp_db.add_monitor(
         name="Ryzen 7 7800X3D",
@@ -27,7 +36,7 @@ async def test_processor_inbox_to_outbox_flow(tmp_db: Database, sample_settings:
         "https://www.kabum.com.br/produto/12345"
     )
     await tmp_db.insert_inbox_message(
-        chat_id=-100123,
+        chat_id=chat_id,
         chat_title="Promoções Hardware",
         message_id=42,
         sender_id=None,
@@ -64,10 +73,42 @@ async def test_processor_inbox_to_outbox_flow(tmp_db: Database, sample_settings:
     sent_count = await processor.process_pending_outbox()
     assert sent_count == 1
     mock_bot.send_message.assert_called_once()
+    keyboard = mock_bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard
+    urls = [button.url for row in keyboard for button in row if button.url]
+    assert urls == ["https://www.kabum.com.br/produto/12345"] + ([source_url] if source_url else [])
 
     # Verifica se o outbox foi marcado como enviado
     remaining_outbox = await tmp_db.fetch_pending_outbox()
     assert len(remaining_outbox) == 0
+
+
+@pytest.mark.asyncio
+async def test_coupon_alert_links_to_original_message(tmp_db: Database, sample_settings: Settings):
+    await tmp_db.add_monitor(
+        name="Cupom Kabum", target_price_cents=None, category="coupon", required_keywords=["kabum"]
+    )
+    redeem_url = "https://www.kabum.com.br/cupons"
+    await tmp_db.insert_inbox_message(
+        chat_id=-1001234567890,
+        chat_title="Promoções",
+        message_id=70,
+        sender_id=None,
+        raw_text=f"Kabum\nCupom: PROMO100\nResgate: {redeem_url}",
+        posted_at=datetime.now(timezone.utc).isoformat(),
+    )
+    bot = MagicMock()
+    bot.send_message = AsyncMock(return_value=MagicMock(message_id=9999))
+    processor = OfferProcessor(sample_settings, tmp_db, bot)
+
+    await processor.process_pending_inbox()
+    await processor.process_pending_outbox()
+
+    bot.send_message.assert_awaited_once()
+    keyboard = bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard
+    assert [button.url for row in keyboard for button in row if button.url] == [
+        redeem_url,
+        "https://t.me/c/1234567890/70",
+    ]
 
 
 @pytest.mark.asyncio
@@ -103,7 +144,9 @@ async def test_product_alert_uses_ad_title_and_notifies_once(tmp_db: Database, s
     for name in ("ps5", "playstation 5"):
         await tmp_db.add_monitor(name=name, target_price_cents=None, required_keywords=["ps5"])
 
-    processor = OfferProcessor(sample_settings, tmp_db, MagicMock())
+    bot = MagicMock()
+    bot.send_message = AsyncMock(return_value=MagicMock(message_id=9999))
+    processor = OfferProcessor(sample_settings, tmp_db, bot)
     posted_at = datetime.now(timezone.utc).isoformat()
     controller = "Controle Sem Fio Sony DualSense Hyperpop, PS5, Remix Green, Verde - 1000048534"
     console = "Console Sony PlayStation 5 Slim 1 TB"
@@ -128,7 +171,7 @@ async def test_product_alert_uses_ad_title_and_notifies_once(tmp_db: Database, s
     ):
         before = len(await tmp_db.fetch_pending_outbox())
         await tmp_db.insert_inbox_message(
-            chat_id=-100123,
+            chat_id=-(1001234567890 + message_id),
             chat_title="Promoções",
             message_id=message_id,
             sender_id=None,
@@ -142,3 +185,10 @@ async def test_product_alert_uses_ad_title_and_notifies_once(tmp_db: Database, s
         assert expected_price in outbox[-1]["text"]
         assert expected_header in outbox[-1]["text"]
         assert (await tmp_db.get_offer(outbox[-1]["offer_id"])).title == expected_title
+
+    await processor.process_pending_outbox()
+    price_drop = bot.send_message.await_args_list[1].kwargs
+    assert "QUEDA DE PREÇO" in price_drop["text"]
+    assert "https://t.me/c/1234567892/2" in {
+        button.url for row in price_drop["reply_markup"].inline_keyboard for button in row
+    }

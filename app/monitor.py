@@ -85,8 +85,7 @@ class TelegramMonitor:
             return
 
         # 2. Verifica se o chat está na allowlist cadastrada no banco
-        active_sources = await self.db.get_active_source_ids()
-        if active_sources and chat_id not in active_sources:
+        if not await self.db.is_source_active(chat_id):
             return
 
         # 3. Obtém título amigável do chat

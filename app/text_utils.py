@@ -33,6 +33,11 @@ TRACKING_QUERY_PARAMS: Set[str] = {
     "cmpid",
 }
 
+_COMMUNITY_HOSTS = (
+    "t.me", "telegram.me", "telegram.dog", "whatsapp.com", "wa.me",
+    "discord.gg", "discord.com", "instagram.com", "facebook.com",
+)
+
 # Regex para encontrar URLs em texto
 URL_REGEX = re.compile(
     r"(?i)\b((?:https?://|www\d{0,3}[.]|[a-z0-9.\-]+[.][a-z]{2,4}/)(?:[^\s()<>]+|\(([^\s()<>]+|(\([^\s()<>]+\)))\))+(?:\(([^\s()<>]+|(\([^\s()<>]+\)))\)|[^\s`!()\[\]{};:'\".,<>?«»“”‘’]))"
@@ -104,6 +109,19 @@ def extract_urls(text: str) -> List[str]:
             raw_url = "https://" + raw_url
         found.append(raw_url)
     return found
+
+
+def is_commercial_url(url: str) -> bool:
+    """Exclui links de comunidades sem descartar lojas ou encurtadores desconhecidos."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+    except ValueError:
+        return False
+    return bool(
+        parsed.scheme in ("http", "https")
+        and host and not any(host == domain or host.endswith("." + domain) for domain in _COMMUNITY_HOSTS)
+    )
 
 
 def canonicalize_url(url: str) -> str:

@@ -26,6 +26,29 @@ def configure_logging(level_name: str) -> None:
     )
 
 
+async def _run_monitor(monitor: TelegramMonitor, retry_delay: float = 5.0) -> None:
+    logger = logging.getLogger(__name__)
+    missing_session = False
+    while True:
+        if not monitor.is_session_ready():
+            if not missing_session:
+                logger.warning("Sessão MTProto ausente. Autentique com: python -m scripts.auth_telethon")
+            missing_session = True
+        else:
+            missing_session = False
+            try:
+                try:
+                    await monitor.start()
+                    await monitor.run_until_disconnected()
+                finally:
+                    await monitor.stop()
+            except Exception:
+                logger.exception("Falha no monitor MTProto; reconectando em %s s", retry_delay)
+            else:
+                logger.warning("Monitor MTProto desconectado; reconectando em %s s", retry_delay)
+        await asyncio.sleep(retry_delay)
+
+
 async def main() -> None:
     """Função principal assíncrona que inicia todos os serviços em conjunto."""
     settings = Settings.load()
@@ -80,31 +103,9 @@ async def main() -> None:
         except asyncio.CancelledError:
             pass
 
-    async def run_monitor() -> None:
-        if not monitor.is_session_ready():
-            logger.warning(
-                "Arquivo de sessão MTProto não encontrado em: %s. "
-                "O bot de comandos continuará funcionando, mas para monitorar canais "
-                "é necessário autenticar uma vez executando: python -m scripts.auth_telethon",
-                settings.session_path,
-            )
-            # Aguarda sinal de encerramento
-            await shutdown_event.wait()
-            return
-
-        try:
-            await monitor.start()
-            await monitor.run_until_disconnected()
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            logger.error("Erro no cliente Telethon: %s", e)
-        finally:
-            await monitor.stop()
-
     bot_task = asyncio.create_task(run_bot(), name="bot_polling")
     processor_task = asyncio.create_task(run_processor(), name="processor_loop")
-    monitor_task = asyncio.create_task(run_monitor(), name="telethon_monitor")
+    monitor_task = asyncio.create_task(_run_monitor(monitor), name="telethon_monitor")
     tasks.extend([bot_task, processor_task, monitor_task])
 
     # Espera até o sinal de desligamento
@@ -119,7 +120,6 @@ async def main() -> None:
         t.cancel()
 
     await asyncio.gather(*tasks, return_exceptions=True)
-    await monitor.stop()
     await bot.session.close()
     logger.info("OfertasMonitor finalizado com sucesso.")
 

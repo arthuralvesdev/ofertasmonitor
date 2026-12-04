@@ -15,6 +15,7 @@ class DeduplicationAction(str, Enum):
     NEW_OFFER = "new_offer"
     DUPLICATE_IGNORE = "duplicate_ignore"
     PRICE_DROP_NOTIFY = "price_drop_notify"
+    PRICE_FOUND_NOTIFY = "price_found_notify"
 
 
 def generate_deal_fingerprint(
@@ -64,6 +65,7 @@ async def evaluate_deduplication(
     """
     Avalia a oferta contra o histórico recente no banco SQLite:
     - Se não existir nos últimos window_hours: NEW_OFFER
+    - Se existir sem preço e a nova publicação trouxer um preço: PRICE_FOUND_NOTIFY
     - Se existir e o novo preço for estritamente menor: PRICE_DROP_NOTIFY
     - Se existir com o mesmo preço ou maior: DUPLICATE_IGNORE
     """
@@ -92,7 +94,9 @@ async def evaluate_deduplication(
 
     # Comparação de preço para detectar queda real (price drop)
     old_cents = existing.price_cents
-    if price_cents is not None and old_cents is not None:
+    if price_cents is not None:
+        if old_cents is None:
+            return DeduplicationAction.PRICE_FOUND_NOTIFY, existing
         if price_cents < old_cents:
             # Queda de preço real encontrada!
             return DeduplicationAction.PRICE_DROP_NOTIFY, existing

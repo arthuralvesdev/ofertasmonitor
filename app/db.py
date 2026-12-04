@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS offers (
     raw_chat_title TEXT,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
-    sightings_count INTEGER NOT NULL DEFAULT 1,
+    sightings_count INTEGER NOT NULL DEFAULT 0,
     notification_status TEXT NOT NULL DEFAULT 'pending',
     ignored_by_user INTEGER NOT NULL DEFAULT 0,
     notification_message_id INTEGER
@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     status TEXT NOT NULL DEFAULT 'pending',
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
+    retry_at TEXT,
     sent_at TEXT,
     created_at TEXT NOT NULL
 );
@@ -178,6 +179,17 @@ class Database:
         """Aplica o schema inicial."""
         async with self.connect() as conn:
             await conn.executescript(SCHEMA_SQL)
+            async with conn.execute("PRAGMA table_info(notification_outbox)") as cur:
+                columns = {row["name"] for row in await cur.fetchall()}
+            if "retry_at" not in columns:
+                await conn.execute("ALTER TABLE notification_outbox ADD COLUMN retry_at TEXT")
+            await conn.execute(
+                """
+                UPDATE offers
+                SET sightings_count = (SELECT COUNT(*) FROM offer_sightings s WHERE s.offer_id = offers.id)
+                WHERE sightings_count != (SELECT COUNT(*) FROM offer_sightings s WHERE s.offer_id = offers.id)
+                """
+            )
             await conn.commit()
 
     # --- MONITORS ---
@@ -338,11 +350,12 @@ class Database:
             )
             await conn.commit()
 
-    async def get_active_source_ids(self) -> List[int]:
+    async def is_source_active(self, chat_id: int) -> bool:
         async with self.connect() as conn:
-            async with conn.execute("SELECT chat_id FROM sources WHERE is_active = 1") as cur:
-                rows = await cur.fetchall()
-                return [r["chat_id"] for r in rows]
+            async with conn.execute(
+                "SELECT 1 FROM sources WHERE chat_id = ? AND is_active = 1", (chat_id,)
+            ) as cur:
+                return await cur.fetchone() is not None
 
     async def list_sources(self) -> List[Dict[str, Any]]:
         async with self.connect() as conn:
@@ -482,7 +495,7 @@ class Database:
                     original_url, canonical_url, deal_fingerprint, title,
                     raw_message_id, raw_chat_id, raw_chat_title,
                     first_seen_at, last_seen_at, sightings_count, notification_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'pending')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending')
                 """,
                 (
                     monitor_id,
@@ -587,8 +600,12 @@ class Database:
     async def fetch_pending_outbox(self, limit: int = 20) -> List[Dict[str, Any]]:
         async with self.connect() as conn:
             async with conn.execute(
-                "SELECT * FROM notification_outbox WHERE status = 'pending' ORDER BY id ASC LIMIT ?",
-                (limit,),
+                """
+                SELECT * FROM notification_outbox
+                WHERE status = 'pending' AND (retry_at IS NULL OR retry_at <= ?)
+                ORDER BY id ASC LIMIT ?
+                """,
+                (utc_now_iso(), limit),
             ) as cur:
                 rows = await cur.fetchall()
                 return [dict(r) for r in rows]
@@ -614,6 +631,30 @@ class Database:
                 """,
                 (message_id, offer_id),
             )
+            await conn.commit()
+
+    async def schedule_notification_retry(
+        self, outbox_id: int, error: str, delay: float, *, pause_chat_id: Optional[int] = None
+    ) -> None:
+        retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+        async with self.connect() as conn:
+            await conn.execute(
+                """
+                UPDATE notification_outbox
+                SET attempts = attempts + 1, last_error = ?, retry_at = ?
+                WHERE id = ?
+                """,
+                (error, retry_at, outbox_id),
+            )
+            if pause_chat_id is not None:
+                await conn.execute(
+                    """
+                    UPDATE notification_outbox SET retry_at = ?
+                    WHERE chat_id = ? AND status = 'pending'
+                        AND (retry_at IS NULL OR retry_at < ?)
+                    """,
+                    (retry_at, pause_chat_id, retry_at),
+                )
             await conn.commit()
 
     async def mark_notification_failed(self, outbox_id: int, error: str) -> None:

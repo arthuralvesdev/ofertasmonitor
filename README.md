@@ -111,11 +111,15 @@ docker compose logs -f ofertasmonitor
 
 O container está configurado com `restart: unless-stopped` e voltará a rodar automaticamente sempre que o servidor reiniciar.
 
+Se a conexão de monitoramento do Telegram cair, o serviço tenta restabelecê-la automaticamente. Alertas com falhas temporárias de envio ficam na fila para uma nova tentativa.
+
 ---
 
 ## 📱 Comandos no Telegram Privado
 
-Na conversa privada com o bot, envie `/menu` ou `/start`. Toque em **Adicionar monitor**, digite o nome do produto e informe o preço máximo ou toque em **Sem limite de preço**. **Cancelar** descarta o cadastro em andamento. Use **Meus monitores** para ver os monitores cadastrados.
+Na conversa privada com o bot, envie `/menu` ou `/start`. Use **Adicionar monitor** para cadastrar um produto e **Fontes** para consultar os canais ativos. Em **Meus monitores**, toque no nome do produto para pausar ou reativar alertas, alterar o teto de preço ou consultar estatísticas.
+
+Nos alertas, **Ver monitor** abre o monitor correspondente sem alterar a mensagem. **Ignorar** remove apenas essa ação: os links de compra e da mensagem original continuam disponíveis.
 
 | Comando | Descrição | Exemplo |
 |---|---|---|
@@ -137,16 +141,20 @@ Na conversa privada com o bot, envie `/menu` ou `/start`. Toque em **Adicionar m
 | `/addsource <id> <nome>` | Adiciona grupo à lista monitorada | `/addsource -10012345678 Promos` |
 | `/rmsource <id>` | Desativa um grupo monitorado | `/rmsource -10012345678` |
 
+Somente fontes ativas na allowlist são monitoradas. Se nenhuma estiver ativa, nenhum canal ou grupo será captado.
+
 ---
 
 ## 🧠 Deduplicação e Inteligência de Preços
 
 O alerta de produto mostra o título extraído da publicação, não o nome do monitor. Se não houver uma linha descritiva, o alerta informa que o produto não foi identificado no anúncio.
 
+Alertas de canais e supergrupos incluem o botão **Abrir mensagem original**, que leva à publicação que disparou o alerta. Abra o link com uma conta do Telegram que tenha acesso à origem. Grupos básicos não oferecem esse tipo de link.
+
 Uma mesma publicação de produto gera no máximo um alerta. Quando vários monitores passam pelos filtros, o primeiro cadastrado entre eles fica com o registro no histórico.
 
 1. **Repostagens Ignoradas:** Se o Grupo A, Grupo B e Grupo C publicarem a mesma promoção do Ryzen 7800X3D por R$ 2.199 nas últimas 24 horas, você receberá **apenas 1 notificação**. As outras 2 serão registradas no histórico como ocorrências (sightings).
-2. **Alerta de Queda de Preço:** Se mais tarde a Kabum reduzir a mesma oferta para R$ 1.999, o sistema detecta a redução e dispara um alerta especial: **📉 QUEDA DE PREÇO DETECTADA!**
+2. **Alertas de Preço:** Quando uma oferta que chegou sem preço reaparece com preço, o bot envia um novo alerta. Se o preço já era conhecido e cair, o bot envia **📉 QUEDA DE PREÇO DETECTADA!**
 3. **Proteção contra Parcelas:** Ofertas anunciadas como `10x de R$ 239,90` ou `12x R$ 199,00` não são confundidas com ofertas de R$ 239 ou R$ 199.
 4. **URLs Limpas:** Parâmetros promocionais como `utm_source`, `fbclid` e tags de tracking são removidos para criar links canônicos limpos.
 

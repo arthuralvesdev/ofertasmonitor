@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
-from app.text_utils import strip_accents
+from app.text_utils import extract_urls, is_commercial_url, strip_accents
 
 # Mapeamento de domínios conhecidos para nomes padronizados de lojas
 DOMAIN_STORE_MAP = {
@@ -188,28 +188,17 @@ def extract_coupon_links(text: str, urls: List[str]) -> Tuple[Optional[str], Opt
     cart_url = None
 
     for line in text.splitlines():
-        line_s = line.strip()
-        line_urls = re.findall(r"(https?://\S+)", line_s)
-        if not line_urls:
+        target_url = next((url for url in extract_urls(line) if is_commercial_url(url)), None)
+        if not target_url:
             continue
 
-        target_url = line_urls[0].rstrip(".,)")
-        parsed = urlparse(target_url)
-        netloc = parsed.netloc.lower()
-        if any(skip in netloc for skip in ("alerta", "t.me", "telegram.me", "whatsapp.com")):
-            continue
-
-        if re.search(r"(?i)carrinho", line_s):
+        if re.search(r"(?i)carrinho", line):
             cart_url = target_url
-        elif re.search(r"(?i)(?:resgate|pegue|ative|cupom|aqui|link)", line_s) and not redeem_url:
+        elif re.search(r"(?i)(?:resgate|pegue|ative|cupom|aqui|link)", line) and not redeem_url:
             redeem_url = target_url
 
-    if not redeem_url and urls:
-        for u in urls:
-            parsed = urlparse(u)
-            if not any(skip in parsed.netloc.lower() for skip in ("alerta", "t.me", "whatsapp")):
-                redeem_url = u
-                break
+    if not redeem_url:
+        redeem_url = next((url for url in urls if is_commercial_url(url)), None)
 
     return redeem_url, cart_url
 
