@@ -71,108 +71,27 @@ def evaluate_monitor(
             matched_terms=[],
         )
 
-    # Verificação de categoria de cupom
-    if monitor.category == "coupon":
-        if not is_coupon_drop:
-            return MatchDecision(
-                monitor=monitor,
-                matched=False,
-                reason="Mensagem não é um anúncio de cupom.",
-                matched_terms=[],
-            )
-
-        # Se monitor exige lojas específicas
-        if monitor.allowed_stores and store:
-            store_lower = store.lower()
-            if not any(s.lower() in store_lower for s in monitor.allowed_stores):
-                return MatchDecision(
-                    monitor=monitor,
-                    matched=False,
-                    reason=f"Cupom da loja '{store}' não pertence às lojas autorizadas.",
-                    matched_terms=[],
-                )
-
-        # Checa palavras de exclusão
-        for exc in monitor.excluded_keywords:
-            if contains_term(exc, normalized_text):
-                return MatchDecision(
-                    monitor=monitor,
-                    matched=False,
-                    reason=f"Palavra ignorada detectada no cupom: '{exc}'",
-                    matched_terms=[],
-                )
-
-        # Se monitor é geral para qualquer cupom
-        if any(w in {"todas", "geral", "tudo", "qualquer"} for w in monitor.required_keywords):
-            return MatchDecision(
-                monitor=monitor,
-                matched=True,
-                reason="Cupom detectado para monitor global.",
-                matched_terms=["cupom"],
-            )
-
-        # Se monitor de cupom é para uma loja ou termo específico (ex: 'shopee')
-        matched_terms = []
-        for req in monitor.required_keywords:
-            store_matches = store and contains_term(req, store.lower())
-            text_matches = contains_term(req, normalized_text)
-            if not (store_matches or text_matches):
-                return MatchDecision(
-                    monitor=monitor,
-                    matched=False,
-                    reason=f"Loja/termo do cupom ausente: '{req}'",
-                    matched_terms=[],
-                )
-            matched_terms.append(req)
-
+    is_coupon_monitor = monitor.category == "coupon"
+    if is_coupon_monitor != is_coupon_drop:
         return MatchDecision(
-            monitor=monitor,
-            matched=True,
-            reason="Cupom compatível detectado com sucesso.",
-            matched_terms=matched_terms,
+            monitor, False,
+            "Mensagem não é um anúncio de cupom." if is_coupon_monitor else "Anúncio exclusivo de cupom.",
+            [],
         )
 
-    # Se a mensagem for um anúncio exclusivo de cupom e o monitor for de produto comum,
-    # só aceita se o produto estiver explicitamente citado no anúncio
-    if is_coupon_drop and monitor.category != "coupon":
-        # Se o monitor de produto exige termos específicos que não estão no texto
-        for req in monitor.required_keywords:
-            if not contains_term(req, normalized_text):
-                return MatchDecision(
-                    monitor=monitor,
-                    matched=False,
-                    reason="Anúncio de cupom sem menção ao produto procurado.",
-                    matched_terms=[],
-                )
+    if monitor.allowed_sources and chat_id not in monitor.allowed_sources:
+        return MatchDecision(
+            monitor, False, f"Grupo {chat_id} não está na lista de fontes permitidas do monitor.", [],
+        )
 
-    # 1. Filtro de fontes/grupos permitidos
-    if monitor.allowed_sources:
-        if chat_id not in monitor.allowed_sources:
-            return MatchDecision(
-                monitor=monitor,
-                matched=False,
-                reason=f"Grupo {chat_id} não está na lista de fontes permitidas do monitor.",
-                matched_terms=[],
-            )
-
-    # 2. Filtro de lojas permitidas
     if monitor.allowed_stores:
         if not store:
             return MatchDecision(
-                monitor=monitor,
-                matched=False,
-                reason="Loja da oferta não identificada e o monitor exige lojas específicas.",
-                matched_terms=[],
+                monitor, False, "Loja não identificada e o monitor exige lojas específicas.", [],
             )
         store_lower = store.lower()
-        allowed_stores_lower = [s.lower() for s in monitor.allowed_stores]
-        if not any(allowed in store_lower for allowed in allowed_stores_lower):
-            return MatchDecision(
-                monitor=monitor,
-                matched=False,
-                reason=f"Loja '{store}' não autorizada para este monitor.",
-                matched_terms=[],
-            )
+        if not any(allowed.lower() in store_lower for allowed in monitor.allowed_stores):
+            return MatchDecision(monitor, False, f"Loja '{store}' não autorizada para este monitor.", [])
 
     # 3. Filtro de palavras ignoradas / excluídas (ex: case, adaptador, usado)
     for exc in monitor.excluded_keywords:
@@ -183,11 +102,15 @@ def evaluate_monitor(
                 reason=f"Palavra ignorada detectada: '{exc}'",
                 matched_terms=[],
             )
+    if is_coupon_monitor and any(w in {"todas", "geral", "tudo", "qualquer"} for w in monitor.required_keywords):
+        return MatchDecision(monitor, True, "Cupom detectado para monitor global.", ["cupom"])
 
     # 4. Filtro de termos obrigatórios (AND logic: todos os termos configurados devem existir)
     matched_terms = []
     for req in monitor.required_keywords:
-        if not contains_term(req, normalized_text):
+        if not contains_term(req, normalized_text) and not (
+            is_coupon_monitor and store and contains_term(req, normalize_for_matching(store))
+        ):
             return MatchDecision(
                 monitor=monitor,
                 matched=False,
@@ -206,7 +129,7 @@ def evaluate_monitor(
         )
 
     # 5. Filtro de preço máximo
-    if monitor.target_price_cents is not None:
+    if not is_coupon_monitor and monitor.target_price_cents is not None:
         if price_cents is None:
             return MatchDecision(
                 monitor=monitor,

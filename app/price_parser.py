@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
-from app.text_utils import extract_urls, is_commercial_url, strip_accents
+from app.text_utils import URL_REGEX, extract_urls, is_commercial_url, strip_accents
 
 # Mapeamento de domínios conhecidos para nomes padronizados de lojas
 DOMAIN_STORE_MAP = {
@@ -15,6 +15,7 @@ DOMAIN_STORE_MAP = {
     "amazon.com.br": "Amazon",
     "amzn.to": "Amazon",
     "amazon.com": "Amazon",
+    "link.amazon": "Amazon",
     "terabyteshop.com.br": "Terabyte",
     "terabyte.com.br": "Terabyte",
     "pichau.com.br": "Pichau",
@@ -27,6 +28,7 @@ DOMAIN_STORE_MAP = {
     "s.click.aliexpress.com": "AliExpress",
     "casasbahia.com.br": "Casas Bahia",
     "shopee.com.br": "Shopee",
+    "shope.ee": "Shopee",
     "fastshop.com.br": "Fast Shop",
     "dell.com": "Dell",
     "samsung.com": "Samsung",
@@ -170,25 +172,56 @@ def extract_coupon(text: str) -> Optional[str]:
     return None
 
 
+_DISCOUNT_PATTERN = re.compile(
+    r"(?i)(?:R\$\s*[\d.,]+|\d{1,2}%)\s*(?:off|de\s+desconto)"
+    r"(?:\s+(?:em|acima\s+de|pra|para|nas?\s+compras?)\s+[^\n\r]+)?",
+)
+
+
 def extract_discount_condition(text: str) -> Optional[str]:
     """Extrai regra de desconto promocional (ex: 'R$ 5,00 OFF em R$ 25,00' ou '15% OFF')."""
-    if not text:
-        return None
-    pat = re.compile(
-        r"(?i)(?:R\$\s*[\d.,]+|\d{1,2}%)\s*(?:off|de\s+desconto)(?:\s+(?:em|acima\s+de|pra|para|nas?\s+compras?)\s+[^\n\r]+)?",
-        re.UNICODE,
-    )
-    m = pat.search(text)
-    return m.group(0).strip() if m else None
+    match = _DISCOUNT_PATTERN.search(text)
+    return match.group().strip() if match else None
+
+
+_PURCHASE_CONTEXT = re.compile(
+    r"\b(?:compre|comprar|resgate|resgatar|carrinho|link\s+(?:do\s+produto|da\s+oferta|app|pc))\b",
+    re.IGNORECASE,
+)
+_MEDIA_DOMAINS = ("youtube.com", "youtu.be", "tiktok.com", "twitch.tv")
+
+
+def extract_purchase_urls(text: str) -> list[str]:
+    """Aceita links de lojas e links intermediários com indicação de compra ou resgate."""
+    urls = []
+    previous_context = False
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        line_urls = extract_urls(line)
+        context = bool(_PURCHASE_CONTEXT.search(URL_REGEX.sub("", line) if line_urls else line))
+        for url in line_urls:
+            if not is_commercial_url(url):
+                continue
+            host = urlparse(url).hostname.rstrip(".")
+            if any(host == domain or host.endswith("." + domain) for domain in _MEDIA_DOMAINS):
+                continue
+            if context or previous_context or any(
+                host == domain or host.endswith("." + domain) for domain in DOMAIN_STORE_MAP
+            ):
+                urls.append(url)
+        previous_context = context and not line_urls
+    return urls
 
 
 def extract_coupon_links(text: str, urls: List[str]) -> Tuple[Optional[str], Optional[str]]:
     """Extrai tupla (redeem_url, cart_url) para alertas de cupons."""
     redeem_url = None
     cart_url = None
+    eligible = set(urls)
 
     for line in text.splitlines():
-        target_url = next((url for url in extract_urls(line) if is_commercial_url(url)), None)
+        target_url = next((url for url in extract_urls(line) if url in eligible), None)
         if not target_url:
             continue
 
@@ -197,8 +230,8 @@ def extract_coupon_links(text: str, urls: List[str]) -> Tuple[Optional[str], Opt
         elif re.search(r"(?i)(?:resgate|pegue|ative|cupom|aqui|link)", line) and not redeem_url:
             redeem_url = target_url
 
-    if not redeem_url:
-        redeem_url = next((url for url in urls if is_commercial_url(url)), None)
+    if not redeem_url and urls:
+        redeem_url = urls[0]
 
     return redeem_url, cart_url
 
@@ -328,18 +361,18 @@ def extract_price_details(text: str) -> Tuple[Optional[int], Optional[int], bool
 def parse_message_details(text: str, urls: Optional[List[str]] = None) -> ParsedOfferDetails:
     """Extrai de forma unificada preço, cupom, loja e dados de resgate de cupons."""
     found_urls = urls or []
-    price_cents, normal_cents, is_inst_only = extract_price_details(text)
     coupon = extract_coupon(text)
+    price_text = _DISCOUNT_PATTERN.sub("", text)
+    price_cents, normal_cents, is_inst_only = extract_price_details(price_text)
     store = identify_store(text, found_urls)
     discount_desc = extract_discount_condition(text)
     redeem_url, cart_url = extract_coupon_links(text, found_urls)
 
-    # Detecção de anúncio exclusivo de cupom (Coupon Drop)
-    is_coupon_drop = False
-    if coupon and (discount_desc or re.search(r"(?i)(?:resgate|pegue|ative|cupom\s+\w+!|link\s+carrinho)", text)):
-        is_coupon_drop = True
-        price_cents = None
-        normal_cents = None
+    is_coupon_drop = bool(
+        coupon and price_cents is None and (
+            discount_desc or (redeem_url and re.search(r"(?i)\b(?:resgate|resgatar|pegue|ative)\b", text))
+        )
+    )
 
     return ParsedOfferDetails(
         price_cents=price_cents,

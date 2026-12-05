@@ -24,9 +24,9 @@ from app.bot import (
 from app.config import Settings
 from app.db import Database
 from app.dedupe import DeduplicationAction, evaluate_deduplication, generate_deal_fingerprint
-from app.matcher import find_matching_monitors
-from app.price_parser import parse_message_details
-from app.text_utils import URL_REGEX, canonicalize_url, extract_urls, is_commercial_url, normalize_for_matching
+from app.matcher import contains_term, find_matching_monitors
+from app.price_parser import extract_purchase_urls, parse_message_details
+from app.text_utils import URL_REGEX, canonicalize_url, is_commercial_url, normalize_for_matching
 
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,16 @@ def _extract_product_title(raw_text: str) -> Optional[str]:
     return None
 
 
+_CONVERSATION = re.compile(r"^(?:meu|minha|comprei|peguei|paguei|vendi|alguem|algum|alguma)\b")
+_PRODUCT_CONTEXT = re.compile(r"\b(?:para|compativel|compativeis|compatibilidade)\b")
+
+
+def _matches_product_title(keywords: list[str], title: str, main_title: str) -> bool:
+    return all(contains_term(term, title) for term in keywords) and any(
+        contains_term(term, main_title) for term in keywords
+    )
+
+
 class OfferProcessor:
     """Orquestra o ciclo de vida completo: Inbox -> Filtros -> Deduplicação -> Outbox -> Envio."""
 
@@ -71,16 +81,24 @@ class OfferProcessor:
         posted_at = item["posted_at"]
         inbox_id = item["id"]
 
-        # 1. Extrai URLs e canoniza a URL principal
-        found_urls = [url for url in extract_urls(raw_text) if is_commercial_url(url)]
+        found_urls = extract_purchase_urls(raw_text)
         original_url = found_urls[0] if found_urls else None
+        details = parse_message_details(raw_text, found_urls)
+        product_title = None
+        if not details.is_coupon_drop:
+            if details.price_cents is None or original_url is None:
+                await self.db.mark_inbox_status(inbox_id, "ignored")
+                return
+            product_title = _extract_product_title(raw_text)
+            if not product_title or _CONVERSATION.match(normalize_for_matching(product_title)):
+                await self.db.mark_inbox_status(inbox_id, "ignored")
+                return
         canonical_url = canonicalize_url(original_url) if original_url else None
 
-        # 2. Extrai preço, cupom e loja
-        details = parse_message_details(raw_text, found_urls)
-
-        # 3. Normaliza texto para busca por palavras-chave
         norm_text = normalize_for_matching(raw_text)
+        if _CONVERSATION.match(norm_text):
+            await self.db.mark_inbox_status(inbox_id, "ignored")
+            return
 
         # 4. Busca todos os monitores ativos
         monitors = await self.db.list_monitors(only_active=True)
@@ -98,15 +116,16 @@ class OfferProcessor:
             store=details.store,
             is_coupon_drop=details.is_coupon_drop,
         )
+        if product_title:
+            normalized_title = normalize_for_matching(product_title)
+            main_title = _PRODUCT_CONTEXT.split(normalized_title, maxsplit=1)[0]
+            matches = [
+                match for match in matches
+                if _matches_product_title(match.monitor.required_keywords, normalized_title, main_title)
+            ][:1]
         if not matches:
             await self.db.mark_inbox_status(inbox_id, "ignored")
             return
-
-        # Uma publicação de produto gera um cartão, mesmo se casar com vários monitores.
-        product_title = None
-        if not details.is_coupon_drop:
-            matches = matches[:1]
-            product_title = _extract_product_title(raw_text)
 
         source_id, source_type = resolve_id(chat_id)
         source_url = (
@@ -118,15 +137,13 @@ class OfferProcessor:
         # Processa a deduplicação e a notificação para os monitores selecionados.
         for match in matches:
             monitor = match.monitor
-            title = monitor.name if details.is_coupon_drop else (
-                product_title or "Não identificado no anúncio"
-            )
+            title = product_title or monitor.name
 
             # Calcula a identidade única da oferta
             deal_fp = generate_deal_fingerprint(
                 monitor_id=monitor.id,
                 canonical_url=canonical_url,
-                normalized_title=product_title or f"{chat_id}:{message_id}",
+                normalized_title=title,
                 price_cents=details.price_cents,
                 coupon=details.coupon,
                 store=details.store,
