@@ -147,7 +147,7 @@ Somente fontes ativas na allowlist são monitoradas. Se nenhuma estiver ativa, n
 
 ## 🧠 Deduplicação e Inteligência de Preços
 
-O alerta de produto mostra o título extraído da publicação, não o nome do monitor. Se não houver uma linha descritiva, o alerta informa que o produto não foi identificado no anúncio.
+Alertas de produto exigem que o produto monitorado apareça no título do anúncio, com preço e link de compra. Uma menção na conversa ou na lista de compatibilidade de outro produto não basta. Cupons avulsos continuam sendo tratados pelos monitores de cupons.
 
 Alertas de canais e supergrupos incluem o botão **Abrir mensagem original**, que leva à publicação que disparou o alerta. Abra o link com uma conta do Telegram que tenha acesso à origem. Grupos básicos não oferecem esse tipo de link.
 

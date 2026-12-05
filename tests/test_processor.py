@@ -164,10 +164,6 @@ async def test_product_alert_uses_ad_title_and_notifies_once(tmp_db: Database, s
             3, f"🔥 OFERTA DO DIA\n🎮 {console}\n💵 R$ 3.299,00\nhttps://shopee.com.br/console",
             console, "3.299,00", "OFERTA ENCONTRADA",
         ),
-        (
-            4, "R$ 599\nLink PS5: https://shopee.com.br/sem-titulo",
-            "Não identificado no anúncio", "599,00", "OFERTA ENCONTRADA",
-        ),
     ):
         before = len(await tmp_db.fetch_pending_outbox())
         await tmp_db.insert_inbox_message(

@@ -30,14 +30,22 @@ async def test_first_price_notifies_once_without_false_price_drop(tmp_db, sample
     await tmp_db.add_monitor(name="PS5", target_price_cents=None, required_keywords=["ps5"])
     bot = _bot()
     processor = OfferProcessor(sample_settings, tmp_db, bot)
+    url = "https://www.kabum.com.br/produto/123"
+    # Oferta sem preço que já existia antes de exigir preço nos anúncios.
+    await tmp_db.insert_offer(
+        monitor_id=1, price_cents=None, normal_price_cents=None, store="Kabum", coupon=None,
+        original_url=url, canonical_url=url, deal_fingerprint="legado", title="Console PS5",
+        raw_message_id=1, raw_chat_id=CHAT_ID, raw_chat_title="Promoções",
+        seen_at=datetime.now(timezone.utc).isoformat(),
+    )
     for message_id, suffix in enumerate(("", "\nR$ 2.500,00", "\nR$ 2.500,00"), start=1):
         await _post(tmp_db, message_id, f"Console PS5\nhttps://www.kabum.com.br/produto/123{suffix}")
     await processor.process_pending_inbox()
     await processor.process_pending_outbox()
 
     offers = await tmp_db.get_recent_offers_for_monitor(1)
-    assert [(offer.price_cents, offer.sightings_count) for offer in offers] == [(250000, 3)]
-    assert bot.send_message.await_count == 2
+    assert [(offer.price_cents, offer.sightings_count) for offer in offers] == [(250000, 2)]
+    bot.send_message.assert_awaited_once()
     priced = bot.send_message.await_args.kwargs
     assert "2.500,00" in priced["text"]
     assert "QUEDA DE PREÇO" not in priced["text"]
@@ -50,9 +58,11 @@ async def test_community_links_are_neither_purchase_urls_nor_product_identity(tm
     processor = OfferProcessor(sample_settings, tmp_db, bot)
     purchase = "https://bit.ly/comprar-ps5"
     for message_id, title, link in (
-        (1, "Console PS5", purchase), (2, "Controle PS5", ""), (3, "Carregador PS5", ""),
+        (1, "Console PS5", f"Link do produto: {purchase}"),
+        (2, "Controle PS5", ""),
+        (3, "Carregador PS5", ""),
     ):
-        await _post(tmp_db, message_id, f"{title}\nhttps://t.me/ofertas\nhttps://chat.whatsapp.com/promos\n{link}")
+        await _post(tmp_db, message_id, f"{title}\nR$ 250\nhttps://t.me/ofertas\nhttps://chat.whatsapp.com/promos\n{link}")
     await processor.process_pending_inbox()
     await processor.process_pending_outbox()
 
@@ -61,15 +71,13 @@ async def test_community_links_are_neither_purchase_urls_nor_product_identity(tm
         for call in bot.send_message.await_args_list
     ] == [
         [purchase, "https://t.me/c/1234567890/1"],
-        ["https://t.me/c/1234567890/2"],
-        ["https://t.me/c/1234567890/3"],
     ]
 
 
 @pytest.mark.parametrize("error_type", [TelegramRetryAfter, TelegramNetworkError, TelegramServerError, TelegramBadRequest])
 async def test_outbox_defers_only_transient_errors(tmp_db, sample_settings, monkeypatch, error_type):
     await tmp_db.add_monitor(name="PS5", target_price_cents=None, required_keywords=["ps5"])
-    await _post(tmp_db, 1, "Console PS5\nR$ 2.500,00")
+    await _post(tmp_db, 1, "Console PS5\nR$ 2.500,00\nhttps://www.kabum.com.br/produto/123")
     method = SendMessage(chat_id=sample_settings.admin_telegram_user_id, text="PS5")
     error = (
         TelegramRetryAfter(method, "limite", retry_after=30)
